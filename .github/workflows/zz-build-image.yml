@@ -1,0 +1,128 @@
+name: Build image from upstream release
+
+# Builds Infisical from source in THIS fork and publishes to ghcr.io/abotj4/infisical,
+# so the VPS can pull our image instead of Docker Hub's.
+#
+# Why not trigger on tag push: GitHub's fork-sync (merge-upstream) syncs BRANCHES, not
+# TAGS. This fork will never receive upstream's release tags, so we resolve the latest
+# upstream release via the API and check that exact tag out from upstream directly.
+#
+# Differences from Infisical's official build (both deliberate, neither affects runtime):
+#   - They build via Depot (paid remote builder on their account). We use standard buildx.
+#   - They build linux/amd64 + linux/arm64. We build amd64 only (the VPS is amd64);
+#     arm64 under QEMU on a free runner takes hours.
+# Their Contentful/PostHog build secrets are NOT required: the Dockerfile mounts them
+# with required=false and no-ops without them (see Dockerfile.standalone-infisical:120-129).
+#
+# Builds RELEASE TAGS ONLY, never main. Infisical runs DB migrations on boot, and this
+# image points at a database holding live secrets - bleeding-edge main must never touch it.
+
+on:
+  schedule:
+    # 06:00 UTC, an hour after the fork sync.
+    - cron: '0 6 * * *'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Upstream release tag to build (e.g. v0.162.19). Empty = latest.'
+        required: false
+        default: ''
+      force:
+        description: 'Rebuild even if this tag already exists in GHCR'
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Resolve target upstream release
+        id: target
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const input = `${{ github.event.inputs.version }}`.trim();
+            let tag = input;
+            if (!tag) {
+              const { data: rel } = await github.rest.repos.getLatestRelease({
+                owner: 'Infisical', repo: 'infisical',
+              });
+              tag = rel.tag_name;
+            }
+            if (!/^v\d+\.\d+\.\d+$/.test(tag)) {
+              core.setFailed(`Refusing to build non-release tag: ${tag}`);
+              return;
+            }
+            core.setOutput('tag', tag);
+            core.info(`Target upstream release: ${tag}`);
+
+      - name: Skip if already published
+        id: exists
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const tag = '${{ steps.target.outputs.tag }}';
+            if (`${{ github.event.inputs.force }}` === 'true') {
+              core.setOutput('skip', 'false'); return;
+            }
+            try {
+              const { data: versions } = await github.request(
+                'GET /users/{username}/packages/container/{package_name}/versions',
+                { username: context.repo.owner, package_name: 'infisical' });
+              const has = versions.some(v =>
+                (v.metadata?.container?.tags || []).includes(tag));
+              core.setOutput('skip', has ? 'true' : 'false');
+              core.info(has ? `${tag} already in GHCR - skipping` : `${tag} not built yet`);
+            } catch (e) {
+              core.info(`Package not found yet (${e.status}) - will build`);
+              core.setOutput('skip', 'false');
+            }
+
+      - name: Checkout upstream at release tag
+        if: steps.exists.outputs.skip == 'false'
+        uses: actions/checkout@v4
+        with:
+          repository: Infisical/infisical
+          ref: ${{ steps.target.outputs.tag }}
+          fetch-depth: 1
+
+      - name: Set up Docker Buildx
+        if: steps.exists.outputs.skip == 'false'
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        if: steps.exists.outputs.skip == 'false'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push
+        if: steps.exists.outputs.skip == 'false'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile.standalone-infisical
+          platforms: linux/amd64
+          push: true
+          tags: |
+            ghcr.io/${{ github.repository_owner }}/infisical:${{ steps.target.outputs.tag }}
+            ghcr.io/${{ github.repository_owner }}/infisical:latest
+          build-args: |
+            INFISICAL_PLATFORM_VERSION=${{ steps.target.outputs.tag }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Summary
+        if: steps.exists.outputs.skip == 'false'
+        run: |
+          echo "### Built ghcr.io/${{ github.repository_owner }}/infisical:${{ steps.target.outputs.tag }}" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "VPS does NOT auto-deploy this. To roll it out, bump the tag in" >> $GITHUB_STEP_SUMMARY
+          echo '/opt/infisical/docker-compose.override.yml and `docker compose up -d`.' >> $GITHUB_STEP_SUMMARY
