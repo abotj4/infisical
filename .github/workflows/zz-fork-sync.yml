@@ -1,0 +1,74 @@
+name: Sync fork with upstream
+
+# Keeps abotj4/infisical current with Infisical/infisical.
+# Uses GitHub's native merge-upstream endpoint (the "Sync fork" button) — the merge
+# happens server-side, so no local push of upstream's workflow files is involved and
+# the GITHUB_TOKEN workflow-file restriction never applies.
+#
+# The fork carries no local patch today, so this is always a clean fast-forward.
+# If a patch is ever added to main, merge-upstream will report a conflict instead of
+# merging, and this workflow opens an issue rather than failing silently.
+
+on:
+  schedule:
+    # Daily 05:00 UTC — security fixes land in a secrets manager, don't sit on them a week.
+    - cron: '0 5 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  issues: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Merge upstream into main
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const owner = context.repo.owner;
+            const repo = context.repo.repo;
+
+            let result;
+            try {
+              const res = await github.request('POST /repos/{owner}/{repo}/merge-upstream', {
+                owner, repo, branch: 'main',
+              });
+              result = res.data;
+              core.info(`merge-upstream: ${result.merge_type} — ${result.message}`);
+            } catch (err) {
+              // 409 = diverged (a local patch conflicts with upstream). Surface it.
+              core.warning(`merge-upstream failed: ${err.status} ${err.message}`);
+              const title = 'Infisical fork sync needs manual attention';
+              const existing = await github.rest.issues.listForRepo({
+                owner, repo, state: 'open', labels: 'fork-sync',
+              });
+              if (existing.data.length === 0) {
+                await github.rest.issues.create({
+                  owner, repo, title,
+                  labels: ['fork-sync'],
+                  body: `Automatic fork sync could not fast-forward \`main\`.\n\n`
+                      + `\`\`\`\n${err.status} ${err.message}\n\`\`\`\n\n`
+                      + `This usually means the fork has local commits that diverge from upstream.\n`
+                      + `Resolve locally:\n\`\`\`bash\ngit fetch upstream\ngit rebase upstream/main\n`
+                      + `git push --force-with-lease origin main\n\`\`\``,
+                });
+              }
+              return;
+            }
+
+            // Report what changed so the run log is useful at a glance.
+            const cmp = await github.rest.repos.compareCommits({
+              owner, repo, base: 'main', head: `${owner}:main`,
+            }).catch(() => null);
+            core.notice(`Fork sync: ${result.merge_type}. ${result.base_branch || 'main'} updated.`);
+
+      - name: Report current version
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const { data: rel } = await github.rest.repos.getLatestRelease({
+              owner: 'Infisical', repo: 'infisical',
+            }).catch(() => ({ data: null })) || {};
+            if (rel) core.notice(`Upstream latest release: ${rel.tag_name} (${rel.published_at})`);
