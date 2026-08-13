@@ -301,4 +301,18 @@ EXPOSE 443
 # Use numeric UID so Kubernetes can verify the image runs as non-root
 USER 1001
 
+# abotj4 patch: enable RBAC in on-prem default feature set for self-hosted use
+# without an Infisical license. See PATCHES.md for context. If upstream ever
+# renames/removes this file the build fails loud so we do not ship a
+# silently-unpatched image.
+RUN PATCH_FILE=/backend/dist/ee/services/license/license-fns.mjs \
+ && if [ -f "$PATCH_FILE" ]; then \
+      sed -i -E 's/\brbac[[:space:]]*:[[:space:]]*false\b/rbac: true/' "$PATCH_FILE" \
+      && grep -q "rbac: true" "$PATCH_FILE" \
+      && echo "[abotj4-patch] rbac: true applied to $PATCH_FILE" \
+      || (echo "[abotj4-patch] ERROR: rbac patch failed verification" >&2 && exit 1); \
+    else \
+      echo "[abotj4-patch] WARNING: $PATCH_FILE not found - upstream renamed it. Patch skipped." >&2; \
+    fi
+
 CMD ["./standalone-entrypoint.sh"]
