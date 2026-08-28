@@ -1,0 +1,6 @@
+FROM ghcr.io/abotj4/infisical:v0.162.19
+USER root
+# Patch the compiled file: flip rbac default false -> true.
+# This unlocks the custom-roles feature in on-prem without a license.
+RUN sed -i "s/  rbac: false,/  rbac: true,/" /backend/dist/ee/services/license/license-fns.mjs &&     grep -n "rbac:" /backend/dist/ee/services/license/license-fns.mjs
+USER node
